@@ -46,6 +46,7 @@ model Appointment {
   barberId       String
   serviceId      String
   customerId     String
+  customerName   String
   startAt        DateTime          @db.Timestamptz(3)
   endAt          DateTime          @db.Timestamptz(3)
   // These values are snapshots from booking time, independent of later catalog edits.

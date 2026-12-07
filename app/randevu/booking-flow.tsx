@@ -25,6 +25,21 @@ type BookingDraft = {
 type CalendarMonth = { year: number; month: number };
 type Barber = { id: string; name: string };
 type BookingService = { id: string; name: string; durationMinutes: number; price: number };
+type AvailabilitySlot = { start: string; end: string };
+type AvailabilityState = { key: string; status: "loading" } |
+  { key: string; status: "success"; slots: AvailabilitySlot[] } |
+  { key: string; status: "error"; error: string };
+type CreatedAppointment = {
+  id: string;
+  barberId: string;
+  serviceId: string;
+  customerName: string;
+  startAt: string;
+  endAt: string;
+  durationMinutes: number;
+  price: number;
+  status: "BOOKED";
+};
 
 function isBarberArray(value: unknown): value is Barber[] {
   return Array.isArray(value) && value.every((item: unknown) =>
@@ -44,18 +59,37 @@ function isServiceArray(value: unknown): value is BookingService[] {
   );
 }
 
+function isAvailabilityResponse(value: unknown): value is { slots: AvailabilitySlot[] } {
+  return typeof value === "object" && value !== null && "slots" in value &&
+    Array.isArray(value.slots) && value.slots.every((slot: unknown) =>
+      typeof slot === "object" && slot !== null &&
+      "start" in slot && typeof slot.start === "string" &&
+      "end" in slot && typeof slot.end === "string",
+    );
+}
+
+function isCreatedAppointmentResponse(value: unknown): value is { appointment: CreatedAppointment } {
+  if (typeof value !== "object" || value === null || !("appointment" in value)) return false;
+  const appointment = value.appointment;
+  return typeof appointment === "object" && appointment !== null &&
+    "id" in appointment && typeof appointment.id === "string" &&
+    "barberId" in appointment && typeof appointment.barberId === "string" &&
+    "serviceId" in appointment && typeof appointment.serviceId === "string" &&
+    "customerName" in appointment && typeof appointment.customerName === "string" &&
+    "startAt" in appointment && typeof appointment.startAt === "string" &&
+    Number.isFinite(Date.parse(appointment.startAt)) &&
+    "endAt" in appointment && typeof appointment.endAt === "string" &&
+    Number.isFinite(Date.parse(appointment.endAt)) &&
+    "durationMinutes" in appointment && Number.isInteger(appointment.durationMinutes) &&
+    "price" in appointment && Number.isInteger(appointment.price) &&
+    "status" in appointment && appointment.status === "BOOKED";
+}
+
 function isCampaignService(service: BookingService) {
   return service.name === "Saç + Sakal + Bakım";
 }
 
 const initialDraft: BookingDraft = { barberId: "", serviceId: "", date: "", time: "", name: "", phone: "" };
-const sampleAppointment = {
-  barberId: "barber-1",
-  date: "2026-12-10",
-  start: "15:20",
-  end: "15:50",
-  serviceId: "haircut",
-};
 const weekdays = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
 const bookingTimeZone = "Europe/Istanbul";
 
@@ -79,18 +113,6 @@ function dateWindowError(dateValue: string, todayValue: string) {
   if (dateValue < todayValue) return "Geçmiş bir tarih seçilemez.";
   if (dateValue > addCalendarDays(todayValue, 7)) return "En fazla 7 gün sonrasına randevu seçebilirsiniz.";
   return "";
-}
-
-function createTimeSlots(durationMinutes: number) {
-  const startOfDay = 8 * 60;
-  const endOfDay = 20 * 60;
-  const slots: string[] = [];
-
-  for (let minutes = startOfDay; minutes + durationMinutes <= endOfDay; minutes += 10) {
-    slots.push(`${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`);
-  }
-
-  return slots;
 }
 
 function getPhoneError(phone: string) {
@@ -125,6 +147,14 @@ function displayDate(dateValue: string) {
   return new Intl.DateTimeFormat("tr-TR", { day: "numeric", month: "long", year: "numeric", timeZone: bookingTimeZone }).format(new Date(Date.UTC(year, month - 1, day, 12)));
 }
 
+function displayAppointmentTime(value: string) {
+  return new Intl.DateTimeFormat("tr-TR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: bookingTimeZone,
+  }).format(new Date(value));
+}
+
 export default function BookingFlow() {
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<BookingDraft>(initialDraft);
@@ -135,6 +165,10 @@ export default function BookingFlow() {
   const [services, setServices] = useState<BookingService[]>([]);
   const [servicesLoading, setServicesLoading] = useState(true);
   const [servicesError, setServicesError] = useState("");
+  const [availabilityState, setAvailabilityState] = useState<AvailabilityState | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submissionError, setSubmissionError] = useState("");
+  const [createdAppointment, setCreatedAppointment] = useState<CreatedAppointment | null>(null);
   const [today, setToday] = useState("");
   const [calendarMonth, setCalendarMonth] = useState<CalendarMonth>({ year: 2000, month: 0 });
   useEffect(() => {
@@ -193,10 +227,70 @@ export default function BookingFlow() {
 
   const selectedBarber = barbers.find((barber) => barber.id === draft.barberId);
   const selectedService = services.find((service) => service.id === draft.serviceId);
-  const timeSlots = useMemo(
-    () => selectedService ? createTimeSlots(selectedService.durationMinutes) : [],
-    [selectedService],
-  );
+  const availabilityKey = JSON.stringify([draft.barberId, draft.serviceId, draft.date]);
+  const currentAvailability = availabilityState?.key === availabilityKey ? availabilityState : null;
+  const availabilitySlots = currentAvailability?.status === "success" ? currentAvailability.slots : [];
+  const availabilityLoading = step === 3 && (currentAvailability === null || currentAvailability.status === "loading");
+  const availabilityError = currentAvailability?.status === "error" ? currentAvailability.error : "";
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    async function loadAvailability() {
+      try {
+        await Promise.resolve();
+        if (!active || controller.signal.aborted || step !== 3) return;
+
+        if (!draft.barberId || !draft.serviceId || !draft.date) {
+          setAvailabilityState({ key: availabilityKey, status: "error", error: "Müsait saatleri görmek için berber, hizmet ve tarih seçin." });
+          return;
+        }
+
+        const todayValue = localDateValue(new Date());
+        const rangeError = dateWindowError(draft.date, todayValue);
+        if (rangeError) {
+          setAvailabilityState({ key: availabilityKey, status: "error", error: rangeError });
+          return;
+        }
+
+        setAvailabilityState({ key: availabilityKey, status: "loading" });
+        const params = new URLSearchParams({
+          barberId: draft.barberId,
+          serviceId: draft.serviceId,
+          date: draft.date,
+        });
+        const response = await fetch(`/api/availability?${params.toString()}`, { signal: controller.signal });
+        const result: unknown = await response.json();
+        if (!response.ok) {
+          const message = typeof result === "object" && result !== null && "error" in result && typeof result.error === "string"
+            ? result.error
+            : "Müsait saatler yüklenemedi. Lütfen tekrar deneyin.";
+          throw new Error(message);
+        }
+        if (!isAvailabilityResponse(result)) throw new Error("Müsait saat yanıtı beklenen biçimde değil.");
+
+        if (!active || controller.signal.aborted) return;
+        setAvailabilityState({ key: availabilityKey, status: "success", slots: result.slots });
+        setDraft((current) => current.time && !result.slots.some((slot) => slot.start === current.time)
+          ? { ...current, time: "" }
+          : current);
+      } catch (error) {
+        if (active && !controller.signal.aborted) {
+          setAvailabilityState({
+            key: availabilityKey,
+            status: "error",
+            error: error instanceof Error ? error.message : "Müsait saatler yüklenemedi. Lütfen tekrar deneyin.",
+          });
+        }
+      }
+    }
+
+    void loadAvailability();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [availabilityKey, draft.barberId, draft.date, draft.serviceId, step]);
   const calendarCells = useMemo(() => {
     const { year, month } = calendarMonth;
     const firstWeekday = (new Date(Date.UTC(year, month, 1)).getUTCDay() + 6) % 7;
@@ -227,6 +321,9 @@ export default function BookingFlow() {
       }
     }
     if (step === 3 && !draft.time) nextErrors.time = "Devam etmek için bir saat seçin.";
+    else if (step === 3 && (!availabilitySlots.some((slot) => slot.start === draft.time) || currentAvailability?.status !== "success")) {
+      nextErrors.time = "Seçilen saat artık müsait değil. Lütfen başka bir saat seçin.";
+    }
     if (step === 4) {
       const nameParts = draft.name.trim().split(/\s+/).filter(Boolean);
       if (nameParts.length === 0) nextErrors.name = "Ad ve soyad alanı zorunludur.";
@@ -252,7 +349,77 @@ export default function BookingFlow() {
 
   function goBack() {
     setErrors({});
+    setSubmissionError("");
     setStep((current) => Math.max(current - 1, 0));
+  }
+
+  async function submitAppointment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isSubmitting || createdAppointment) return;
+
+    if (
+      !selectedBarber ||
+      !selectedService ||
+      !draft.date ||
+      !draft.time ||
+      !availabilitySlots.some((slot) => slot.start === draft.time)
+    ) {
+      setSubmissionError("Randevu bilgileriniz eksik veya seçilen saat artık müsait değil. Lütfen seçimlerinizi kontrol edin.");
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmissionError("");
+
+    try {
+      const response = await fetch("/api/appointments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          barberId: draft.barberId,
+          serviceId: draft.serviceId,
+          date: draft.date,
+          startTime: draft.time,
+          customerName: draft.name.trim(),
+          customerPhone: `+90${draft.phone}`,
+        }),
+      });
+      const result: unknown = await response.json().catch(() => null);
+
+      if (response.status === 409) {
+        setSubmissionError("Seçilen saat artık müsait değil. Lütfen geri dönüp başka bir saat seçin.");
+        return;
+      }
+      if (response.status === 404) {
+        setSubmissionError("Seçtiğiniz berber veya hizmet artık kullanılamıyor. Lütfen seçimlerinizi güncelleyin.");
+        return;
+      }
+      if (response.status === 400 || response.status === 422) {
+        const message = typeof result === "object" && result !== null && "error" in result && typeof result.error === "string"
+          ? result.error
+          : "Bilgileriniz doğrulanamadı. Lütfen randevu bilgilerinizi kontrol edin.";
+        setSubmissionError(message);
+        return;
+      }
+      if (response.status !== 201 || !isCreatedAppointmentResponse(result)) {
+        setSubmissionError("Randevu şu anda oluşturulamadı. Lütfen daha sonra tekrar deneyin.");
+        return;
+      }
+
+      setCreatedAppointment(result.appointment);
+    } catch {
+      setSubmissionError("Sunucuya ulaşılamadı. Lütfen bağlantınızı kontrol edip tekrar deneyin.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    if (step === stepNames.length - 1) {
+      void submitAppointment(event);
+      return;
+    }
+    goForward(event);
   }
 
   function changeDate(value: string) {
@@ -300,17 +467,6 @@ export default function BookingFlow() {
     });
   }
 
-  function isOccupied(slot: string) {
-    if (draft.barberId !== sampleAppointment.barberId || draft.date !== sampleAppointment.date || !selectedService) return false;
-    const toMinutes = (time: string) => {
-      const [hours, minutes] = time.split(":").map(Number);
-      return hours * 60 + minutes;
-    };
-    const candidateStart = toMinutes(slot);
-    const candidateEnd = candidateStart + selectedService.durationMinutes;
-    return candidateStart < toMinutes(sampleAppointment.end) && candidateEnd > toMinutes(sampleAppointment.start);
-  }
-
   function chooseCalendarDate(day: number) {
     const value = `${calendarMonth.year}-${String(calendarMonth.month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     changeDate(value);
@@ -331,16 +487,16 @@ export default function BookingFlow() {
       <div className="booking-shell">
         <div className="booking-heading">
           <p className="eyebrow"><span className="eyebrow-line"></span> BARBERBOOK · RANDEVU</p>
-          <h1>Size göre bir <em>zaman.</em></h1>
-          <p>Berberinizi ve hizmetinizi seçerek randevu önizlemesi oluşturun.</p>
+          <h1>{createdAppointment ? <>Randevunuz <em>oluşturuldu.</em></> : <>Size göre bir <em>zaman.</em></>}</h1>
+          <p>{createdAppointment ? "Randevu bilgileriniz başarıyla kaydedildi." : "Berberinizi ve hizmetinizi seçerek randevu önizlemesi oluşturun."}</p>
         </div>
 
         <aside className="booking-preview-notice" aria-label="Önizleme hakkında bilgi">
           <span aria-hidden="true">✳</span>
-          <p><strong>Önizleme modu</strong> · Gösterilen saatler örnek amaçlıdır; kayıtlı randevu verisiyle doğrulanmaz. Bu akış randevu kaydetmez veya rezervasyon onayı oluşturmaz.</p>
+          <p><strong>{createdAppointment ? "Randevunuz kaydedildi" : "Randevu önizlemesi"}</strong> · {createdAppointment ? "Randevu bilgileriniz aşağıda." : "Saatler mevcut kayıtlarla kontrol edilir; randevu yalnızca son onayınızdan sonra kaydedilir."}</p>
         </aside>
 
-        <section className="booking-panel" aria-label="Randevu önizleme adımları">
+        <section className="booking-panel" aria-label={createdAppointment ? "Oluşturulan randevu özeti" : "Randevu adımları"}>
           <ol className="booking-steps" aria-label="Randevu adımları">
             {stepNames.map((name, index) => (
               <li className={index === step ? "active" : index < step ? "complete" : ""} key={name} aria-current={index === step ? "step" : undefined}>
@@ -350,10 +506,10 @@ export default function BookingFlow() {
             ))}
           </ol>
 
-          <form className="booking-content" onSubmit={goForward} noValidate>
+          <form className="booking-content" onSubmit={handleSubmit} noValidate>
             <div className="booking-step-heading">
-              <div><span className="booking-step-count">ADIM 0{step + 1} / 06</span><h2>{step === 5 ? "Seçimlerinizi kontrol edin" : stepNames[step]}</h2></div>
-              <p>{stepHints[step]}</p>
+              <div><span className="booking-step-count">ADIM 0{step + 1} / 06</span><h2>{createdAppointment ? "Randevunuz oluşturuldu" : step === 5 ? "Seçimlerinizi kontrol edin" : stepNames[step]}</h2></div>
+              <p>{createdAppointment ? "Randevu özetiniz aşağıda yer alıyor." : stepHints[step]}</p>
             </div>
 
             {step === 0 && (barbersLoading ? (
@@ -385,18 +541,38 @@ export default function BookingFlow() {
 
             {step === 2 && <div className="calendar-step"><div className="calendar-head"><button type="button" aria-label="Önceki ay" disabled={Boolean(today && calendarMonth.year === Number(today.slice(0, 4)) && calendarMonth.month === Number(today.slice(5, 7)) - 1)} onClick={() => setCalendarMonth((month) => { const previous = new Date(Date.UTC(month.year, month.month - 1, 1)); return { year: previous.getUTCFullYear(), month: previous.getUTCMonth() }; })}>←</button><h3>{new Intl.DateTimeFormat("tr-TR", { month: "long", year: "numeric", timeZone: bookingTimeZone }).format(new Date(Date.UTC(calendarMonth.year, calendarMonth.month, 1, 12)))}</h3><button type="button" aria-label="Sonraki ay" onClick={() => setCalendarMonth((month) => { const next = new Date(Date.UTC(month.year, month.month + 1, 1)); return { year: next.getUTCFullYear(), month: next.getUTCMonth() }; })}>→</button></div><div className="calendar-grid" role="group" aria-label="Tarih seçimi">{weekdays.map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}{calendarCells.map((day, index) => day === null ? <span className="calendar-empty" key={`empty-${index}`} aria-hidden="true"></span> : (() => { const dateValue = `${calendarMonth.year}-${String(calendarMonth.month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`; const isPast = Boolean(today && dateValue < today); const isFutureLocked = Boolean(today && dateValue > addCalendarDays(today, 7)); const isDateDisabled = isPast || isFutureLocked; const isSelected = draft.date === dateValue; const isToday = Boolean(today && dateValue === today); return <button type="button" aria-pressed={isSelected} aria-label={isFutureLocked ? `${displayDate(dateValue)} — henüz randevuya açılmadı` : displayDate(dateValue)} title={isFutureLocked ? "Henüz randevuya açılmadı" : undefined} disabled={isDateDisabled} className={`calendar-day ${isSelected ? "selected" : ""} ${isToday ? "today" : ""} ${isPast ? "past-date" : ""} ${isFutureLocked ? "future-unavailable" : ""}`} key={dateValue} onClick={() => chooseCalendarDate(day)}>{isFutureLocked && <span className="calendar-lock" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none"><path d="M3.5 5V3.75a2.5 2.5 0 0 1 5 0V5" stroke="currentColor" strokeWidth="1" /><rect x="2.5" y="5" width="7" height="5.5" rx="1" stroke="currentColor" strokeWidth="1" /><path d="M6 7v1.5" stroke="currentColor" strokeWidth="1" /></svg></span>}{day}</button>; })())}</div><p id={errors.date ? "date-error" : "date-help"} className={errors.date ? "field-error" : "field-help"}>{errors.date || (draft.date ? `Seçilen tarih: ${displayDate(draft.date)}` : "Bugün ve sonraki 7 gün içinde bir tarih seçin.")}</p></div>}
 
-            {step === 3 && <div className="time-step"><div className="preview-day"><span>{displayDate(draft.date)}</span><span>{selectedBarber?.name} · {selectedService ? formatDuration(selectedService.durationMinutes) : ""}</span></div><p className="field-help">08:00–20:00 çalışma aralığı · 10 dakikalık başlangıç aralıkları</p><div className="availability-test-note"><strong>Test / önizleme doluluğu</strong><span>Berber 1 · 10 Aralık 2026 · Saç Kesimi · 15:20–15:50</span><span>Yalnızca bu berber ve tarihte örnek olarak uygulanır; gerçek rezervasyon değildir.</span></div><div className="time-grid" role="radiogroup" aria-label="Örnek başlangıç saati">
-              {timeSlots.map((slot) => { const occupied = isOccupied(slot); const hourStart = slot.endsWith(":00"); return <button type="button" role="radio" aria-checked={draft.time === slot} aria-disabled={occupied} disabled={occupied} title={occupied ? "Test verisindeki randevuyla çakışıyor" : undefined} className={`time-option ${hourStart ? "hour-start" : ""} ${occupied ? "occupied" : ""} ${draft.time === slot ? "selected" : ""}`} key={slot} onClick={() => select("time", slot)}>{slot}</button>; })}
-            </div><div className="time-legend"><span><i className="legend-hour"></i> Tam saat</span><span><i className="legend-occupied"></i> Test verisinde dolu</span></div>{errors.time && <p className="field-error" role="alert">{errors.time}</p>}<p className="time-disclaimer">Diğer saatler yalnızca süre ve çalışma saati kurallarıyla oluşturulan örnek seçeneklerdir; gerçek takvim kontrol edilmez.</p></div>}
+            {step === 3 && <div className="time-step"><div className="preview-day"><span>{displayDate(draft.date)}</span><span>{selectedBarber?.name} · {selectedService ? formatDuration(selectedService.durationMinutes) : ""}</span></div><p className="field-help">08:00–20:00 çalışma aralığı · 10 dakikalık başlangıç aralıkları</p>{availabilityLoading ? <p className="field-help" role="status" aria-live="polite">Müsait saatler kontrol ediliyor…</p> : availabilityError ? <p className="field-error" role="alert">{availabilityError}</p> : availabilitySlots.length === 0 ? <p className="field-help" role="status">Bu tarih için uygun müsait saat bulunamadı. Başka bir tarih deneyin.</p> : <><div className="time-grid" role="radiogroup" aria-label="Müsait başlangıç saatleri">
+              {availabilitySlots.map((slot) => { const hourStart = slot.start.endsWith(":00"); return <button type="button" role="radio" aria-checked={draft.time === slot.start} className={`time-option ${hourStart ? "hour-start" : ""} ${draft.time === slot.start ? "selected" : ""}`} key={slot.start} onClick={() => select("time", slot.start)}>{slot.start}</button>; })}
+            </div><div className="time-legend"><span><i className="legend-hour"></i> Tam saat</span></div><p className="time-disclaimer">Saatler mevcut randevu kayıtlarına göre listelenir; seçim bu aşamada rezervasyon oluşturmaz.</p></>}{errors.time && <p className="field-error" role="alert">{errors.time}</p>}</div>}
 
             {step === 4 && <div className="customer-fields"><div className="field-group"><label htmlFor="customer-name">Ad ve soyad</label><input id="customer-name" name="name" type="text" autoComplete="name" maxLength={100} value={draft.name} aria-invalid={Boolean(errors.name)} aria-describedby={errors.name ? "name-error" : undefined} onChange={changeName} onBlur={finishName} placeholder="Adınızı ve soyadınızı yazın" />{errors.name && <p id="name-error" className="field-error" role="alert">{errors.name}</p>}</div><div className="field-group"><label htmlFor="customer-phone">Telefon numarası</label><div className="phone-input-wrap"><span className="phone-prefix" aria-hidden="true">+90</span><input id="customer-phone" name="tel-national" type="tel" inputMode="numeric" autoComplete="tel-national" maxLength={12} value={formatNationalPhone(draft.phone)} aria-invalid={Boolean(errors.phone)} aria-describedby={errors.phone ? "phone-error" : "phone-help"} onChange={changePhone} onKeyDown={(event) => { if (event.ctrlKey || event.metaKey || event.altKey || ["Backspace", "Delete", "Tab", "Enter", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || /^\d$/.test(event.key)) return; event.preventDefault(); }} placeholder="5__ ___ ____" /><span className="visually-hidden">Ülke kodu +90 sabittir. 5 ile başlayan 10 rakam girin.</span></div><p id={errors.phone ? "phone-error" : "phone-help"} className={errors.phone ? "field-error" : "field-help"}>{errors.phone || "+90 sabit ülke kodudur; 5 ile başlayan 10 rakam girin. Bilgiler kaydedilmez."}</p></div></div>}
 
-            {step === 5 && <div className="summary-card"><div className="summary-notice">Bu, kaydedilmeyen bir randevu önizlemesidir.</div><dl><div><dt>Berber</dt><dd>{selectedBarber?.name}</dd></div><div><dt>Hizmet</dt><dd>{selectedService?.name}{selectedService && isCampaignService(selectedService) && <span className="summary-campaign">Kampanyalı Paket</span>}</dd></div><div><dt>Süre</dt><dd>{selectedService ? formatDuration(selectedService.durationMinutes) : ""}</dd></div><div><dt>Fiyat</dt><dd className="summary-price">{selectedService ? formatPrice(selectedService.price) : ""}</dd></div><div><dt>Tarih</dt><dd>{displayDate(draft.date)}</dd></div><div><dt>Saat</dt><dd>{draft.time}–{selectedService ? (() => { const [hours, minutes] = draft.time.split(":").map(Number); const end = hours * 60 + minutes + selectedService.durationMinutes; return `${String(Math.floor(end / 60)).padStart(2, "0")}:${String(end % 60).padStart(2, "0")}`; })() : ""}</dd></div><div><dt>Müşteri</dt><dd>{draft.name}</dd></div><div><dt>Telefon</dt><dd>+90 {formatNationalPhone(draft.phone)}</dd></div></dl></div>}
+            {step === 5 && <div className="summary-card">
+              <div className="summary-notice" role={createdAppointment ? "status" : undefined}>
+                {createdAppointment ? "Randevu başarıyla oluşturuldu." : "Bu, henüz kaydedilmemiş bir randevu önizlemesidir."}
+              </div>
+              <dl>
+                <div><dt>Berber</dt><dd>{selectedBarber?.name}</dd></div>
+                <div><dt>Hizmet</dt><dd>{selectedService?.name}{selectedService && isCampaignService(selectedService) && <span className="summary-campaign">Kampanyalı Paket</span>}</dd></div>
+                <div><dt>Süre</dt><dd>{formatDuration(createdAppointment?.durationMinutes ?? selectedService?.durationMinutes ?? 0)}</dd></div>
+                <div><dt>Fiyat</dt><dd className="summary-price">{formatPrice(createdAppointment?.price ?? selectedService?.price ?? 0)}</dd></div>
+                <div><dt>Tarih</dt><dd>{createdAppointment ? displayDate(localDateValue(new Date(createdAppointment.startAt))) : displayDate(draft.date)}</dd></div>
+                <div><dt>Saat</dt><dd>{createdAppointment ? `${displayAppointmentTime(createdAppointment.startAt)}–${displayAppointmentTime(createdAppointment.endAt)}` : `${draft.time}–${selectedService ? (() => { const [hours, minutes] = draft.time.split(":").map(Number); const end = hours * 60 + minutes + selectedService.durationMinutes; return `${String(Math.floor(end / 60)).padStart(2, "0")}:${String(end % 60).padStart(2, "0")}`; })() : ""}`}</dd></div>
+                <div><dt>Müşteri</dt><dd>{createdAppointment?.customerName ?? draft.name}</dd></div>
+                <div><dt>Telefon</dt><dd>+90 {formatNationalPhone(draft.phone)}</dd></div>
+                {createdAppointment && <><div><dt>Randevu numarası</dt><dd>{createdAppointment.id}</dd></div><div><dt>Durum</dt><dd>Kaydedildi</dd></div></>}
+              </dl>
+            </div>}
 
-            <div className="booking-controls">{step > 0 ? <button type="button" className="booking-previous" onClick={goBack}>← <span>Geri</span></button> : <span></span>}{step < stepNames.length - 1 && <button type="submit" className="button booking-next">{step === 4 ? "Özeti Görüntüle" : "Devam Et"} <span aria-hidden="true">→</span></button>}</div>
+            {submissionError && <p className="field-error" role="alert">{submissionError}</p>}
+            <div className="booking-controls">
+              {step > 0 && !createdAppointment ? <button type="button" className="booking-previous" disabled={isSubmitting} onClick={goBack}>← <span>Geri</span></button> : <span></span>}
+              {step < stepNames.length - 1 && <button type="submit" className="button booking-next">{step === 4 ? "Özeti Görüntüle" : "Devam Et"} <span aria-hidden="true">→</span></button>}
+              {step === stepNames.length - 1 && !createdAppointment && <button type="submit" className="button booking-next" disabled={isSubmitting} aria-busy={isSubmitting}>{isSubmitting ? "Randevu oluşturuluyor…" : "Randevuyu Onayla"} {!isSubmitting && <span aria-hidden="true">→</span>}</button>}
+            </div>
           </form>
         </section>
-        <p className="booking-footer-note">Bu önizleme randevu oluşturmaz. Gerçek randevu kaydı bu aşamanın kapsamında değildir.</p>
+        <p className="booking-footer-note">{createdAppointment ? "Randevu kaydınız tamamlandı." : "Randevu, son onayınızı verene kadar kaydedilmez."}</p>
       </div>
     </main>
   );
