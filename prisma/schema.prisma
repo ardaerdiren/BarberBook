@@ -12,7 +12,14 @@ datasource db {
 
 enum AppointmentStatus {
   BOOKED
+  COMPLETED
   CANCELLED
+  NO_SHOW
+}
+
+enum AdminLoginAttemptStatus {
+  PENDING
+  FAILED
 }
 
 model Barber {
@@ -21,6 +28,7 @@ model Barber {
   isActive     Boolean       @default(true)
   createdAt    DateTime      @default(now())
   appointments Appointment[]
+  services     BarberService[]
 }
 
 model Service {
@@ -31,6 +39,7 @@ model Service {
   isActive         Boolean       @default(true)
   createdAt        DateTime      @default(now())
   appointments     Appointment[]
+  barbers          BarberService[]
 }
 
 model Customer {
@@ -47,17 +56,69 @@ model Appointment {
   serviceId      String
   customerId     String
   customerName   String
+  barberName     String
+  serviceName    String
   startAt        DateTime          @db.Timestamptz(3)
   endAt          DateTime          @db.Timestamptz(3)
   // These values are snapshots from booking time, independent of later catalog edits.
   price          Int
   durationMinutes Int
   status         AppointmentStatus @default(BOOKED)
+  completedAt    DateTime?         @db.Timestamptz(3)
   createdAt      DateTime          @default(now())
+  archivedAt     DateTime?         @db.Timestamptz(3)
 
   barber   Barber   @relation(fields: [barberId], references: [id])
   service  Service  @relation(fields: [serviceId], references: [id])
   customer Customer @relation(fields: [customerId], references: [id])
+
+  @@index([archivedAt])
+  @@index([customerId, status, startAt], map: "Appointment_customerId_status_startAt_idx")
+  @@index([status, startAt], map: "Appointment_status_startAt_idx")
+}
+
+model BarberService {
+  barberId  String
+  serviceId String
+  createdAt DateTime @default(now())
+
+  barber  Barber  @relation(fields: [barberId], references: [id], onDelete: Cascade)
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@id([barberId, serviceId])
+  @@index([serviceId, barberId])
+}
+
+model BookingIpAttempt {
+  id          String   @id @default(cuid())
+  ipHash      String
+  attemptedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([ipHash, attemptedAt])
+  @@index([attemptedAt])
+}
+
+model BookingSetting {
+  id                   String   @id @default("global")
+  onlineBookingEnabled Boolean  @default(true)
+  updatedAt            DateTime @updatedAt
+}
+
+model SecurityEvent {
+  id               String   @id @default(cuid())
+  eventType        String
+  severity         String
+  occurredAt       DateTime @default(now()) @db.Timestamptz(3)
+  lastOccurredAt   DateTime @db.Timestamptz(3)
+  occurrenceCount  Int      @default(1)
+  ipHash           String?
+  description      String   @db.VarChar(240)
+  action           String?  @db.VarChar(60)
+  dedupeKey        String   @unique
+
+  @@index([eventType, lastOccurredAt])
+  @@index([severity, lastOccurredAt])
+  @@index([lastOccurredAt])
 }
 
 model Admin {
@@ -79,4 +140,16 @@ model AdminSession {
 
   @@index([adminId])
   @@index([expiresAt])
+}
+
+model AdminLoginAttempt {
+  id          String                  @id @default(cuid())
+  ipHash      String
+  usernameHash String
+  status      AdminLoginAttemptStatus @default(PENDING)
+  attemptedAt DateTime                @default(now()) @db.Timestamptz(3)
+
+  @@index([ipHash, attemptedAt])
+  @@index([usernameHash, attemptedAt])
+  @@index([attemptedAt])
 }
