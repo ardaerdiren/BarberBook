@@ -82,8 +82,8 @@ h1, h2, h3, p { margin-top: 0; }
 .section-heading h2, .about-copy h2, .booking-inner h2 { font-size: clamp(43px, 4.1vw, 58px); line-height: 1.08; }
 .section-heading h2 { margin-bottom: 0; }
 .section-intro { max-width: 390px; margin-bottom: 3px; color: var(--muted); font-size: 15px; line-height: 1.8; }
-.service-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; align-items: start; }
-.service-card { min-height: 210px; display: flex; flex-direction: column; padding: 22px 23px 20px; border: 1px solid rgb(245 243 239 / 8%); background: var(--surface); transition: transform .25s ease, border-color .25s ease, background .25s ease; }
+.service-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.service-card { align-self: stretch; height: 100%; min-width: 0; min-height: 210px; display: flex; flex-direction: column; padding: 22px 23px 20px; border: 1px solid rgb(245 243 239 / 8%); background: var(--surface); transition: transform .25s ease, border-color .25s ease, background .25s ease; }
 .service-card:hover { transform: translateY(-5px); border-color: rgb(197 164 109 / 45%); background: var(--surface-raised); }
 .service-card-top { display: flex; justify-content: space-between; color: #a3a097; font-size: 11px; letter-spacing: .1em; }
 .service-arrow { color: var(--gold); font-size: 14px; opacity: .75; }
