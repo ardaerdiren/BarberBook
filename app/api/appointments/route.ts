@@ -1,9 +1,40 @@
 import { prisma } from "@/app/lib/prisma";
+import {
+  hashBookingIdentifier,
+  consumeBookingFormToken,
+  recordBookingIpAttempt,
+  resolveBookingClientIp,
+  validateBookingFormToken,
+} from "@/app/lib/booking/abuse-protection";
+import { hasValidSameOrigin } from "@/app/lib/auth/request-security";
+import {
+  getBookingFormSessionFromCookie,
+  isAllowedBookingContentType,
+  isSameOriginFetchSite,
+} from "@/app/lib/booking/abuse-utils";
+import {
+  getCustomerCooldownWindow,
+  getNextCustomerBookingDate,
+  normalizeCustomerNameForMatch,
+} from "@/app/lib/booking/customer-cooldown";
+import {
+  acquireOnlineBookingReadLock,
+} from "@/app/lib/booking/online-booking-lock";
+import {
+  isOnlineBookingEnabled,
+  ONLINE_BOOKING_DISABLED_MESSAGE,
+} from "@/app/lib/booking/online-booking-policy";
+import {
+  recordSecurityEvent,
+  type SecurityEventAction,
+  type SecurityEventType,
+} from "@/app/lib/admin/security-event-writer";
 
 const timeZone = "Europe/Istanbul";
 const openingMinute = 8 * 60;
 const closingMinute = 20 * 60;
 const slotIntervalMinutes = 10;
+const maxRequestBodyBytes = 8 * 1024;
 const overlapConstraint = "Appointment_no_overlapping_booked_per_barber";
 
 type ZonedParts = {
@@ -18,7 +49,8 @@ type ZonedParts = {
 class RequestError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 404 | 409 | 422,
+    readonly status: 400 | 404 | 409 | 422 | 429 | 503,
+    readonly securityEvent?: { eventType: SecurityEventType; action: SecurityEventAction },
   ) {
     super(message);
   }
@@ -150,19 +182,97 @@ function isOverlapConstraintError(error: unknown) {
   return false;
 }
 
-function errorResponse(message: string, status: number) {
-  return Response.json({ error: message }, { status });
+function errorResponse(message: string, status: number, headers?: HeadersInit) {
+  return Response.json({ error: message }, { status, headers });
+}
+
+async function suspiciousResponse(
+  message: string,
+  status: number,
+  ip: string | null,
+  eventType: SecurityEventType = "BOOKING_INVALID_REQUEST",
+  action: SecurityEventAction = "booking_fields_rejected",
+) {
+  await recordSecurityEvent({ eventType, ip, action });
+  return errorResponse(message, status);
 }
 
 export async function POST(request: Request) {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("İstek gövdesi geçerli JSON olmalıdır.", 400);
+  const clientIp = resolveBookingClientIp(request);
+  if (!clientIp) {
+    return errorResponse("Randevu güvenlik kontrolü yapılandırılamadığı için istek işlenemiyor.", 503);
   }
 
-  if (!isRecord(body)) return errorResponse("İstek gövdesi bir JSON nesnesi olmalıdır.", 400);
+  let ipAttemptAllowed: boolean;
+  try {
+    ipAttemptAllowed = await recordBookingIpAttempt(clientIp);
+  } catch {
+    console.error("POST /api/appointments IP rate limit check failed.");
+    return errorResponse("Randevu güvenlik kontrolü şu anda kullanılamıyor.", 503);
+  }
+  if (!ipAttemptAllowed) {
+    await recordSecurityEvent({
+      eventType: "BOOKING_IP_LIMIT_EXCEEDED",
+      ip: clientIp,
+      action: "ip_rate_limit",
+    });
+    return errorResponse(
+      "Bu ağdan bir saat içinde en fazla 3 randevu denemesi yapılabilir. Lütfen daha sonra tekrar deneyin.",
+      429,
+      { "Retry-After": "3600" },
+    );
+  }
+
+  if (!hasValidSameOrigin(request)) {
+    return suspiciousResponse("İstek kaynağı doğrulanamadı.", 403, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+  }
+
+  const fetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
+  if (!isSameOriginFetchSite(fetchSite ?? null)) {
+    return suspiciousResponse("İstek kaynağı doğrulanamadı.", 403, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+  }
+
+  if (!isAllowedBookingContentType(request.headers.get("content-type"))) {
+    return suspiciousResponse("İstek application/json biçiminde olmalıdır.", 415, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+  }
+
+  const contentLength = request.headers.get("content-length");
+  if (contentLength && Number(contentLength) > maxRequestBodyBytes) {
+    return suspiciousResponse("İstek boyutu izin verilen sınırı aşıyor.", 413, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+  }
+
+  let body: unknown;
+  try {
+    const bodyText = await request.text();
+    if (Buffer.byteLength(bodyText, "utf8") > maxRequestBodyBytes) {
+      return suspiciousResponse("İstek boyutu izin verilen sınırı aşıyor.", 413, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+    }
+    body = JSON.parse(bodyText) as unknown;
+  } catch {
+    return suspiciousResponse("İstek gövdesi geçerli JSON olmalıdır.", 400, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+  }
+
+  if (!isRecord(body)) return suspiciousResponse("İstek gövdesi bir JSON nesnesi olmalıdır.", 400, clientIp, "BOOKING_INVALID_REQUEST", "request_body_rejected");
+
+  const honeypot = body.company_website;
+  if (honeypot !== undefined && (typeof honeypot !== "string" || honeypot.trim())) {
+    return suspiciousResponse("İstek doğrulanamadı. Lütfen formu yeniden gönderin.", 400, clientIp, "BOOKING_HONEYPOT_TRIGGERED", "honeypot");
+  }
+
+  const formSessionId = getBookingFormSessionFromCookie(request.headers.get("cookie"));
+  let formTokenStatus: ReturnType<typeof validateBookingFormToken>;
+  try {
+    formTokenStatus = validateBookingFormToken(body.bookingFormToken, formSessionId);
+  } catch {
+    console.error("POST /api/appointments form token validation failed.");
+    return errorResponse("Randevu güvenlik doğrulaması şu anda kullanılamıyor.", 503);
+  }
+  if (formTokenStatus === "too_fast") {
+    return suspiciousResponse("Form çok hızlı gönderildi. Bilgilerinizi kontrol edip tekrar deneyin.", 422, clientIp, "BOOKING_FORM_TOO_FAST", "form_too_fast");
+  }
+  if (formTokenStatus !== "valid") {
+    return suspiciousResponse("Randevu formu doğrulanamadı veya zaman aşımına uğradı. Sayfayı yenileyip tekrar deneyin.", 422, clientIp, "BOOKING_INVALID_REQUEST", "form_token_rejected");
+  }
 
   const barberId = typeof body.barberId === "string" ? body.barberId.trim() : "";
   const serviceId = typeof body.serviceId === "string" ? body.serviceId.trim() : "";
@@ -172,29 +282,32 @@ export async function POST(request: Request) {
   const submittedPhone = typeof body.customerPhone === "string" ? normalizeTurkishMobile(body.customerPhone.trim()) : null;
 
   if (!barberId || !serviceId || !dateValue || !startTime || !submittedName || !submittedPhone) {
-    return errorResponse(
+    return suspiciousResponse(
       "barberId, serviceId, geçerli bir tarih ve saat, ad-soyad ve Türkiye cep telefonu zorunludur.",
       400,
+      clientIp,
+      "BOOKING_INVALID_REQUEST",
+      "booking_fields_rejected",
     );
   }
 
   if (!isValidDateValue(dateValue)) {
-    return errorResponse("date, YYYY-MM-DD biçiminde geçerli bir tarih olmalıdır.", 400);
+    return suspiciousResponse("date, YYYY-MM-DD biçiminde geçerli bir tarih olmalıdır.", 400, clientIp);
   }
 
   const timeMatch = /^(\d{2}):(\d{2})$/.exec(startTime);
-  if (!timeMatch) return errorResponse("startTime, HH:mm biçiminde geçerli bir saat olmalıdır.", 400);
+  if (!timeMatch) return suspiciousResponse("startTime, HH:mm biçiminde geçerli bir saat olmalıdır.", 400, clientIp);
 
   const hour = Number(timeMatch[1]);
   const minute = Number(timeMatch[2]);
   if (hour > 23 || minute > 59) {
-    return errorResponse("startTime, HH:mm biçiminde geçerli bir saat olmalıdır.", 400);
+    return suspiciousResponse("startTime, HH:mm biçiminde geçerli bir saat olmalıdır.", 400, clientIp);
   }
 
   const now = new Date();
   const today = formatDate(getZonedParts(now));
   if (dateValue < today || dateValue > addCalendarDays(today, 7)) {
-    return errorResponse("Yalnızca bugün ve sonraki 7 gün için randevu alınabilir.", 422);
+    return suspiciousResponse("Yalnızca bugün ve sonraki 7 gün için randevu alınabilir.", 422, clientIp);
   }
 
   const startMinute = hour * 60 + minute;
@@ -203,24 +316,116 @@ export async function POST(request: Request) {
     startMinute >= closingMinute ||
     minute % slotIntervalMinutes !== 0
   ) {
-    return errorResponse("Başlangıç saati 08:00–20:00 arasında ve 10 dakikalık aralıklarda olmalıdır.", 422);
+    return suspiciousResponse("Başlangıç saati 08:00–20:00 arasında ve 10 dakikalık aralıklarda olmalıdır.", 422, clientIp);
+  }
+
+  let tokenConsumption: Awaited<ReturnType<typeof consumeBookingFormToken>>;
+  try {
+    tokenConsumption = await consumeBookingFormToken(body.bookingFormToken, formSessionId);
+  } catch {
+    console.error("POST /api/appointments form token consumption failed.");
+    return errorResponse("Randevu güvenlik doğrulaması şu anda kullanılamıyor.", 503);
+  }
+  if (tokenConsumption === "replayed") {
+    return suspiciousResponse("Bu randevu formu daha önce gönderilmiş. Lütfen formu yeniden doğrulayın.", 422, clientIp, "BOOKING_INVALID_REQUEST", "form_token_rejected");
+  }
+  if (tokenConsumption !== "valid") {
+    return suspiciousResponse("Randevu formu doğrulanamadı veya zaman aşımına uğradı. Lütfen tekrar deneyin.", 422, clientIp, "BOOKING_INVALID_REQUEST", "form_token_rejected");
   }
 
   try {
     const appointment = await prisma.$transaction(async (tx) => {
+      await acquireOnlineBookingReadLock(tx);
+      const bookingSetting = await tx.bookingSetting.findUnique({
+        where: { id: "global" },
+        select: { onlineBookingEnabled: true },
+      });
+      if (!isOnlineBookingEnabled(bookingSetting)) {
+        throw new RequestError(ONLINE_BOOKING_DISABLED_MESSAGE, 503);
+      }
+
+      const bookingInstant = new Date();
+      const phoneLock = hashBookingIdentifier("phone-lock", submittedPhone);
+      await tx.$queryRaw`SELECT 1::int AS locked WHERE pg_advisory_xact_lock(hashtextextended(${`booking-phone:${phoneLock}`}, 0)) IS NOT NULL`;
+
+      const oneHourAgo = new Date(bookingInstant.getTime() - 60 * 60 * 1000);
+      const recentSuccessfulAppointments = await tx.appointment.count({
+        where: {
+          customer: { is: { phone: submittedPhone } },
+          createdAt: { gte: oneHourAgo },
+        },
+      });
+      if (recentSuccessfulAppointments >= 2) {
+        throw new RequestError(
+          "Bu telefon numarasıyla bir saat içinde en fazla 2 başarılı randevu oluşturulabilir.",
+          429,
+          { eventType: "BOOKING_REPEAT_PHONE_BLOCKED", action: "phone_hourly_limit" },
+        );
+      }
+
+      const futureActiveAppointments = await tx.appointment.count({
+        where: {
+          customer: { is: { phone: submittedPhone } },
+          status: "BOOKED",
+          startAt: { gt: bookingInstant },
+        },
+      });
+      if (futureActiveAppointments >= 3) {
+        throw new RequestError(
+          "Bu telefon numarasıyla en fazla 3 gelecek aktif randevu bulunabilir.",
+          429,
+          { eventType: "BOOKING_REPEAT_PHONE_BLOCKED", action: "phone_active_limit" },
+        );
+      }
+
       const barber = await tx.barber.findFirst({
         where: { id: barberId, isActive: true },
-        select: { id: true },
+        select: { id: true, name: true },
       });
       if (!barber) throw new RequestError("Berber bulunamadı veya aktif değil.", 404);
 
       const service = await tx.service.findFirst({
         where: { id: serviceId, isActive: true },
-        select: { id: true, durationMinutes: true, price: true },
+        select: { id: true, name: true, durationMinutes: true, price: true },
       });
       if (!service) throw new RequestError("Hizmet bulunamadı veya aktif değil.", 404);
+      const assignment = await tx.barberService.findUnique({
+        where: { barberId_serviceId: { barberId, serviceId } },
+        select: { barberId: true },
+      });
+      if (!assignment) throw new RequestError("Bu berber seçilen hizmeti sunmuyor.", 404);
       if (!Number.isInteger(service.durationMinutes) || service.durationMinutes <= 0 || service.price < 0) {
         throw new Error("Active service has invalid price or duration.");
+      }
+
+      const cooldownWindow = getCustomerCooldownWindow(dateValue);
+      const samePhoneAppointments = await tx.appointment.findMany({
+        where: {
+          customer: { is: { phone: submittedPhone } },
+          status: { in: ["BOOKED", "COMPLETED"] },
+          startAt: {
+            gte: localTimeToInstant(cooldownWindow.startDate, 0, 0),
+            lt: localTimeToInstant(cooldownWindow.endDateExclusive, 0, 0),
+          },
+        },
+        select: { customerName: true, startAt: true },
+      });
+      const matchingCustomerAppointments = samePhoneAppointments.filter(
+        (existing) => normalizeCustomerNameForMatch(existing.customerName)
+          === normalizeCustomerNameForMatch(submittedName),
+      );
+      if (matchingCustomerAppointments.length > 0) {
+        const nextAllowedDate = matchingCustomerAppointments
+          .map((existing) => getNextCustomerBookingDate(formatDate(getZonedParts(existing.startAt))))
+          .sort()
+          .at(-1);
+        if (nextAllowedDate) {
+          throw new RequestError(
+            `Aynı ad ve telefon numarasıyla en erken ${nextAllowedDate} tarihinden itibaren yeni randevu alabilirsiniz.`,
+            429,
+            { eventType: "BOOKING_REPEAT_PHONE_BLOCKED", action: "phone_name_cooldown" },
+          );
+        }
       }
 
       const startAt = localTimeToInstant(dateValue, hour, minute);
@@ -231,7 +436,6 @@ export async function POST(request: Request) {
       if (endMinute > closingMinute || endAt > closingAt) {
         throw new RequestError("Hizmet bitiş saati 20:00'ı geçemez.", 422);
       }
-      const bookingInstant = new Date();
       if (dateValue === formatDate(getZonedParts(bookingInstant)) && startAt <= bookingInstant) {
         throw new RequestError("Bugün için geçmiş bir saate randevu oluşturulamaz.", 422);
       }
@@ -262,6 +466,8 @@ export async function POST(request: Request) {
           serviceId: service.id,
           customerId: customer.id,
           customerName: submittedName,
+          barberName: barber.name,
+          serviceName: service.name,
           startAt,
           endAt,
           price: service.price,
@@ -272,6 +478,8 @@ export async function POST(request: Request) {
           barberId: true,
           serviceId: true,
           customerName: true,
+          barberName: true,
+          serviceName: true,
           startAt: true,
           endAt: true,
           durationMinutes: true,
@@ -292,12 +500,17 @@ export async function POST(request: Request) {
       { status: 201 },
     );
   } catch (error) {
-    if (error instanceof RequestError) return errorResponse(error.message, error.status);
+    if (error instanceof RequestError) {
+      if (error.securityEvent) {
+        await recordSecurityEvent({ ...error.securityEvent, ip: clientIp });
+      }
+      return errorResponse(error.message, error.status);
+    }
     if (isOverlapConstraintError(error)) {
       return errorResponse("Seçilen saat artık müsait değil. Lütfen başka bir saat seçin.", 409);
     }
 
-    console.error("POST /api/appointments failed:", error);
+    console.error("POST /api/appointments failed.");
     return errorResponse("Randevu oluşturulurken bir sunucu hatası oluştu.", 500);
   }
 }

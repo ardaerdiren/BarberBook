@@ -34,6 +34,8 @@ type CreatedAppointment = {
   barberId: string;
   serviceId: string;
   customerName: string;
+  barberName: string;
+  serviceName: string;
   startAt: string;
   endAt: string;
   durationMinutes: number;
@@ -68,6 +70,11 @@ function isAvailabilityResponse(value: unknown): value is { slots: AvailabilityS
     );
 }
 
+function isBookingChallengeResponse(value: unknown): value is { token: string } {
+  return typeof value === "object" && value !== null &&
+    "token" in value && typeof value.token === "string";
+}
+
 function isCreatedAppointmentResponse(value: unknown): value is { appointment: CreatedAppointment } {
   if (typeof value !== "object" || value === null || !("appointment" in value)) return false;
   const appointment = value.appointment;
@@ -76,6 +83,8 @@ function isCreatedAppointmentResponse(value: unknown): value is { appointment: C
     "barberId" in appointment && typeof appointment.barberId === "string" &&
     "serviceId" in appointment && typeof appointment.serviceId === "string" &&
     "customerName" in appointment && typeof appointment.customerName === "string" &&
+    "barberName" in appointment && typeof appointment.barberName === "string" &&
+    "serviceName" in appointment && typeof appointment.serviceName === "string" &&
     "startAt" in appointment && typeof appointment.startAt === "string" &&
     Number.isFinite(Date.parse(appointment.startAt)) &&
     "endAt" in appointment && typeof appointment.endAt === "string" &&
@@ -155,6 +164,54 @@ function displayAppointmentTime(value: string) {
   }).format(new Date(value));
 }
 
+function BookingPrivacyNotice() {
+  return (
+    <section className="booking-privacy-notice" aria-labelledby="booking-privacy-title">
+      <p className="booking-privacy-kicker">KİŞİSEL VERİLER HAKKINDA</p>
+      <h3 id="booking-privacy-title">KVKK aydınlatma bilgisi</h3>
+      <p className="booking-privacy-lead">
+        Bu bilgilendirme, randevu talebinizde işlenen veriler hakkındadır; açık rıza talebi değildir.
+        Berber, hizmet ve tarih seçimleri müsait saatleri göstermek için son onaydan önce sunucuya iletilir; bu sorgu randevu oluşturmaz. Ad ve telefon bilgileri oluşturma isteğiyle son onayda gönderilir.
+      </p>
+      <dl>
+        <div>
+          <dt>Veri sorumlusu</dt>
+          <dd>[İşletmenin resmi unvanı, adresi ve iletişim bilgileri işletme tarafından eklenmelidir.]</dd>
+        </div>
+        <div>
+          <dt>İşlenen veriler</dt>
+          <dd>Ad ve soyad, telefon numarası, seçilen berber/hizmet ve randevu tarih-saat bilgileri. Güvenlik amacıyla uygulama veritabanında IP adresinden HMAC ile üretilmiş bir değer ve form güvenlik kayıtları da işlenebilir.</dd>
+        </div>
+        <div>
+          <dt>Amaçlar</dt>
+          <dd>Randevu talebini almak ve yönetmek, randevu hizmetini sunmak, randevu hakkında iletişim kurmak ve kötüye kullanım girişimlerini önlemek/güvenlik kayıtlarını tutmak.</dd>
+        </div>
+        <div>
+          <dt>Hukuki sebepler</dt>
+          <dd>[Her amaç ve veri grubu için uygulanacak KVKK hukuki sebepleri işletme tarafından değerlendirilip eklenmelidir; burada hukuki sebep varsayılmamıştır.]</dd>
+        </div>
+        <div>
+          <dt>Aktarım</dt>
+          <dd>
+            Veriler, yetkili işletme personeli ile randevu sisteminin barındırma/veritabanı hizmet sağlayıcılarına aktarılabilir; sağlayıcı ve veri konumu bilgileri işletme tarafından açıklanmalıdır.
+            İşletme WhatsApp ile iletişim kurmayı seçerse telefon numaranız ve açılan/düzenlenen mesaj WhatsApp hizmetine iletilir. Mesaj kendiliğinden gönderilmez.
+          </dd>
+        </div>
+        <div>
+          <dt>Saklama ve haklar</dt>
+          <dd>
+            [Verilerin saklama ve imha süreleri ile veri sorumlusuna başvuru kanalı/adresi işletme tarafından eklenmelidir.]
+            KVKK’nın 11. maddesi kapsamında verilerinizin işlenip işlenmediğini ve işlenme bilgilerini öğrenme; amacını ve aktarım yapılan tarafları öğrenme; eksik/yanlış verilerin düzeltilmesini; kanundaki koşullarda silinmesini/yok edilmesini ve bu işlemlerin aktarım yapılanlara bildirilmesini isteme; münhasıran otomatik analiz sonucuna itiraz etme ve kanuna aykırı işleme nedeniyle zararın giderilmesini talep etme haklarınız bulunur.
+          </dd>
+        </div>
+      </dl>
+      <p className="booking-privacy-completion">
+        Bu metindeki köşeli parantezli işletme bilgileri yayından önce tamamlanmalıdır. Randevu için gerekmeyen pazarlama izni istenmez.
+      </p>
+    </section>
+  );
+}
+
 export default function BookingFlow() {
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<BookingDraft>(initialDraft);
@@ -162,15 +219,49 @@ export default function BookingFlow() {
   const [barbers, setBarbers] = useState<Barber[]>([]);
   const [barbersLoading, setBarbersLoading] = useState(true);
   const [barbersError, setBarbersError] = useState("");
-  const [services, setServices] = useState<BookingService[]>([]);
-  const [servicesLoading, setServicesLoading] = useState(true);
-  const [servicesError, setServicesError] = useState("");
+  const [barberServicesState, setBarberServicesState] = useState<
+    | { barberId: string; status: "success"; services: BookingService[] }
+    | { barberId: string; status: "error"; error: string }
+    | null
+  >(null);
   const [availabilityState, setAvailabilityState] = useState<AvailabilityState | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState("");
   const [createdAppointment, setCreatedAppointment] = useState<CreatedAppointment | null>(null);
   const [today, setToday] = useState("");
+  const [bookingFormToken, setBookingFormToken] = useState("");
+  const [bookingSecurityError, setBookingSecurityError] = useState("");
   const [calendarMonth, setCalendarMonth] = useState<CalendarMonth>({ year: 2000, month: 0 });
+
+  async function refreshBookingChallenge(signal?: AbortSignal) {
+    const response = await fetch("/api/booking-challenge", {
+      cache: "no-store",
+      signal,
+    });
+    const result: unknown = await response.json();
+    if (!response.ok || !isBookingChallengeResponse(result)) {
+      throw new Error("Booking challenge could not be loaded.");
+    }
+    setBookingFormToken(result.token);
+    setBookingSecurityError("");
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function loadBookingChallenge() {
+      try {
+        await refreshBookingChallenge(controller.signal);
+      } catch {
+        if (!controller.signal.aborted) {
+          setBookingSecurityError("Randevu güvenlik doğrulaması alınamadı. Lütfen sayfayı yenileyin.");
+        }
+      }
+    }
+
+    void loadBookingChallenge();
+    return () => controller.abort();
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
 
@@ -199,32 +290,38 @@ export default function BookingFlow() {
   }, []);
 
   useEffect(() => {
+    if (!draft.barberId) return;
+
     const controller = new AbortController();
 
     async function loadServices() {
       try {
-        const response = await fetch("/api/services", { signal: controller.signal });
+        const params = new URLSearchParams({ barberId: draft.barberId });
+        const response = await fetch(`/api/services?${params.toString()}`, { signal: controller.signal });
         if (!response.ok) throw new Error("Service API request failed.");
 
         const result: unknown = await response.json();
-        if (!isServiceArray(result)) {
-          throw new Error("Service API returned an invalid response.");
-        }
-
-        setServices(result);
+        if (!isServiceArray(result)) throw new Error("Service API returned an invalid response.");
+        setBarberServicesState({ barberId: draft.barberId, status: "success", services: result });
       } catch {
         if (!controller.signal.aborted) {
-          setServicesError("Hizmet listesi şu anda yüklenemiyor. Lütfen daha sonra tekrar deneyin.");
+          setBarberServicesState({
+            barberId: draft.barberId,
+            status: "error",
+            error: "Bu berberin hizmet listesi şu anda yüklenemiyor. Lütfen tekrar deneyin.",
+          });
         }
-      } finally {
-        if (!controller.signal.aborted) setServicesLoading(false);
       }
     }
 
     void loadServices();
     return () => controller.abort();
-  }, []);
+  }, [draft.barberId]);
 
+  const currentBarberServices = barberServicesState?.barberId === draft.barberId ? barberServicesState : null;
+  const services = currentBarberServices?.status === "success" ? currentBarberServices.services : [];
+  const servicesLoading = Boolean(draft.barberId) && currentBarberServices === null;
+  const servicesError = currentBarberServices?.status === "error" ? currentBarberServices.error : "";
   const selectedBarber = barbers.find((barber) => barber.id === draft.barberId);
   const selectedService = services.find((service) => service.id === draft.serviceId);
   const availabilityKey = JSON.stringify([draft.barberId, draft.serviceId, draft.date]);
@@ -357,6 +454,11 @@ export default function BookingFlow() {
     event.preventDefault();
     if (isSubmitting || createdAppointment) return;
 
+    if (!bookingFormToken) {
+      setSubmissionError(bookingSecurityError || "Randevu güvenlik doğrulaması yükleniyor. Lütfen biraz sonra tekrar deneyin.");
+      return;
+    }
+
     if (
       !selectedBarber ||
       !selectedService ||
@@ -368,6 +470,8 @@ export default function BookingFlow() {
       return;
     }
 
+    const formData = new FormData(event.currentTarget);
+    const honeypot = formData.get("company_website");
     setIsSubmitting(true);
     setSubmissionError("");
 
@@ -382,12 +486,28 @@ export default function BookingFlow() {
           startTime: draft.time,
           customerName: draft.name.trim(),
           customerPhone: `+90${draft.phone}`,
+          bookingFormToken,
+          company_website: typeof honeypot === "string" ? honeypot : "",
         }),
       });
       const result: unknown = await response.json().catch(() => null);
 
       if (response.status === 409) {
         setSubmissionError("Seçilen saat artık müsait değil. Lütfen geri dönüp başka bir saat seçin.");
+        return;
+      }
+      if (response.status === 429) {
+        const message = typeof result === "object" && result !== null && "error" in result && typeof result.error === "string"
+          ? result.error
+          : "Randevu deneme sınırına ulaşıldı. Lütfen daha sonra tekrar deneyin.";
+        setSubmissionError(message);
+        return;
+      }
+      if (response.status === 503) {
+        const message = typeof result === "object" && result !== null && "error" in result && typeof result.error === "string"
+          ? result.error
+          : "Randevu güvenlik kontrolü şu anda kullanılamıyor. Lütfen daha sonra tekrar deneyin.";
+        setSubmissionError(message);
         return;
       }
       if (response.status === 404) {
@@ -410,6 +530,12 @@ export default function BookingFlow() {
     } catch {
       setSubmissionError("Sunucuya ulaşılamadı. Lütfen bağlantınızı kontrol edip tekrar deneyin.");
     } finally {
+      try {
+        await refreshBookingChallenge();
+      } catch {
+        setBookingFormToken("");
+        setBookingSecurityError("Randevu güvenlik doğrulaması yenilenemedi. Lütfen sayfayı yenileyin.");
+      }
       setIsSubmitting(false);
     }
   }
@@ -507,6 +633,10 @@ export default function BookingFlow() {
           </ol>
 
           <form className="booking-content" onSubmit={handleSubmit} noValidate>
+            <div className="booking-honeypot" aria-hidden="true">
+              <label htmlFor="company-website">Website</label>
+              <input id="company-website" name="company_website" type="text" tabIndex={-1} autoComplete="off" />
+            </div>
             <div className="booking-step-heading">
               <div><span className="booking-step-count">ADIM 0{step + 1} / 06</span><h2>{createdAppointment ? "Randevunuz oluşturuldu" : step === 5 ? "Seçimlerinizi kontrol edin" : stepNames[step]}</h2></div>
               <p>{createdAppointment ? "Randevu özetiniz aşağıda yer alıyor." : stepHints[step]}</p>
@@ -545,15 +675,23 @@ export default function BookingFlow() {
               {availabilitySlots.map((slot) => { const hourStart = slot.start.endsWith(":00"); return <button type="button" role="radio" aria-checked={draft.time === slot.start} className={`time-option ${hourStart ? "hour-start" : ""} ${draft.time === slot.start ? "selected" : ""}`} key={slot.start} onClick={() => select("time", slot.start)}>{slot.start}</button>; })}
             </div><div className="time-legend"><span><i className="legend-hour"></i> Tam saat</span></div><p className="time-disclaimer">Saatler mevcut randevu kayıtlarına göre listelenir; seçim bu aşamada rezervasyon oluşturmaz.</p></>}{errors.time && <p className="field-error" role="alert">{errors.time}</p>}</div>}
 
-            {step === 4 && <div className="customer-fields"><div className="field-group"><label htmlFor="customer-name">Ad ve soyad</label><input id="customer-name" name="name" type="text" autoComplete="name" maxLength={100} value={draft.name} aria-invalid={Boolean(errors.name)} aria-describedby={errors.name ? "name-error" : undefined} onChange={changeName} onBlur={finishName} placeholder="Adınızı ve soyadınızı yazın" />{errors.name && <p id="name-error" className="field-error" role="alert">{errors.name}</p>}</div><div className="field-group"><label htmlFor="customer-phone">Telefon numarası</label><div className="phone-input-wrap"><span className="phone-prefix" aria-hidden="true">+90</span><input id="customer-phone" name="tel-national" type="tel" inputMode="numeric" autoComplete="tel-national" maxLength={12} value={formatNationalPhone(draft.phone)} aria-invalid={Boolean(errors.phone)} aria-describedby={errors.phone ? "phone-error" : "phone-help"} onChange={changePhone} onKeyDown={(event) => { if (event.ctrlKey || event.metaKey || event.altKey || ["Backspace", "Delete", "Tab", "Enter", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || /^\d$/.test(event.key)) return; event.preventDefault(); }} placeholder="5__ ___ ____" /><span className="visually-hidden">Ülke kodu +90 sabittir. 5 ile başlayan 10 rakam girin.</span></div><p id={errors.phone ? "phone-error" : "phone-help"} className={errors.phone ? "field-error" : "field-help"}>{errors.phone || "+90 sabit ülke kodudur; 5 ile başlayan 10 rakam girin. Bilgiler kaydedilmez."}</p></div></div>}
+            {step === 4 && <>
+              <BookingPrivacyNotice />
+              <div className="customer-fields">
+                <div className="field-group"><label htmlFor="customer-name">Ad ve soyad</label><input id="customer-name" name="name" type="text" autoComplete="name" maxLength={100} value={draft.name} aria-invalid={Boolean(errors.name)} aria-describedby={errors.name ? "name-error" : undefined} onChange={changeName} onBlur={finishName} placeholder="Adınızı ve soyadınızı yazın" />{errors.name && <p id="name-error" className="field-error" role="alert">{errors.name}</p>}</div>
+                <div className="field-group"><label htmlFor="customer-phone">Telefon numarası</label><div className="phone-input-wrap"><span className="phone-prefix" aria-hidden="true">+90</span><input id="customer-phone" name="tel-national" type="tel" inputMode="numeric" autoComplete="tel-national" maxLength={12} value={formatNationalPhone(draft.phone)} aria-invalid={Boolean(errors.phone)} aria-describedby={errors.phone ? "phone-error" : "phone-help"} onChange={changePhone} onKeyDown={(event) => { if (event.ctrlKey || event.metaKey || event.altKey || ["Backspace", "Delete", "Tab", "Enter", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || /^\d$/.test(event.key)) return; event.preventDefault(); }} placeholder="5__ ___ ____" /><span className="visually-hidden">Ülke kodu +90 sabittir. 5 ile başlayan 10 rakam girin.</span></div><p id={errors.phone ? "phone-error" : "phone-help"} className={errors.phone ? "field-error" : "field-help"}>{errors.phone || "+90 sabit ülke kodudur; 5 ile başlayan 10 rakam girin. Ad ve telefonunuz, son onayınıza kadar bu sayfada kalır; randevu isteği son onayla sunucuya gönderilir."}</p></div>
+              </div>
+            </>}
 
-            {step === 5 && <div className="summary-card">
+            {step === 5 && <>
+              <BookingPrivacyNotice />
+              <div className="summary-card">
               <div className="summary-notice" role={createdAppointment ? "status" : undefined}>
                 {createdAppointment ? "Randevu başarıyla oluşturuldu." : "Bu, henüz kaydedilmemiş bir randevu önizlemesidir."}
               </div>
               <dl>
-                <div><dt>Berber</dt><dd>{selectedBarber?.name}</dd></div>
-                <div><dt>Hizmet</dt><dd>{selectedService?.name}{selectedService && isCampaignService(selectedService) && <span className="summary-campaign">Kampanyalı Paket</span>}</dd></div>
+                <div><dt>Berber</dt><dd>{createdAppointment?.barberName ?? selectedBarber?.name}</dd></div>
+                <div><dt>Hizmet</dt><dd>{createdAppointment?.serviceName ?? selectedService?.name}{selectedService && isCampaignService(selectedService) && <span className="summary-campaign">Kampanyalı Paket</span>}</dd></div>
                 <div><dt>Süre</dt><dd>{formatDuration(createdAppointment?.durationMinutes ?? selectedService?.durationMinutes ?? 0)}</dd></div>
                 <div><dt>Fiyat</dt><dd className="summary-price">{formatPrice(createdAppointment?.price ?? selectedService?.price ?? 0)}</dd></div>
                 <div><dt>Tarih</dt><dd>{createdAppointment ? displayDate(localDateValue(new Date(createdAppointment.startAt))) : displayDate(draft.date)}</dd></div>
@@ -562,7 +700,8 @@ export default function BookingFlow() {
                 <div><dt>Telefon</dt><dd>+90 {formatNationalPhone(draft.phone)}</dd></div>
                 {createdAppointment && <><div><dt>Randevu numarası</dt><dd>{createdAppointment.id}</dd></div><div><dt>Durum</dt><dd>Kaydedildi</dd></div></>}
               </dl>
-            </div>}
+              </div>
+            </>}
 
             {submissionError && <p className="field-error" role="alert">{submissionError}</p>}
             <div className="booking-controls">
@@ -572,7 +711,7 @@ export default function BookingFlow() {
             </div>
           </form>
         </section>
-        <p className="booking-footer-note">{createdAppointment ? "Randevu kaydınız tamamlandı." : "Randevu, son onayınızı verene kadar kaydedilmez."}</p>
+        <p className="booking-footer-note">{createdAppointment ? "Randevu kaydınız tamamlandı." : "Ad ve telefon bilgileriniz bu sayfada kalır. Randevu oluşturma isteği yalnızca son onay düğmesine bastığınızda gönderilir; kayıt başarılı olduğunda randevunuz oluşturulur."}</p>
       </div>
     </main>
   );

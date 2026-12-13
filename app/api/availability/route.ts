@@ -118,7 +118,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const [barber, service] = await Promise.all([
+    const [barber, service, assignment] = await Promise.all([
       prisma.barber.findFirst({
         where: { id: barberId, isActive: true },
         select: { id: true },
@@ -127,10 +127,15 @@ export async function GET(request: Request) {
         where: { id: serviceId, isActive: true },
         select: { id: true, durationMinutes: true },
       }),
+      prisma.barberService.findUnique({
+        where: { barberId_serviceId: { barberId, serviceId } },
+        select: { barberId: true },
+      }),
     ]);
 
     if (!barber) return errorResponse("Berber bulunamadı veya aktif değil.", 404);
     if (!service) return errorResponse("Hizmet bulunamadı veya aktif değil.", 404);
+    if (!assignment) return errorResponse("Bu berber seçilen hizmeti sunmuyor.", 404);
     if (!Number.isInteger(service.durationMinutes) || service.durationMinutes <= 0) {
       console.error("GET /api/availability found an invalid service duration:", serviceId);
       return errorResponse("Hizmet süresi kullanılamıyor.", 500);

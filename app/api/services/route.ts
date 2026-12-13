@@ -1,9 +1,23 @@
 import { prisma } from "@/app/lib/prisma";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const barberId = new URL(request.url).searchParams.get("barberId")?.trim();
+  if (!barberId || barberId.length > 191) {
+    return Response.json({ error: "Geçerli bir barberId parametresi zorunludur." }, { status: 400 });
+  }
+
   try {
+    const barber = await prisma.barber.findFirst({
+      where: { id: barberId, isActive: true },
+      select: { id: true },
+    });
+    if (!barber) return Response.json({ error: "Berber bulunamadı veya aktif değil." }, { status: 404 });
+
     const services = await prisma.service.findMany({
-      where: { isActive: true },
+      where: {
+        isActive: true,
+        barbers: { some: { barberId } },
+      },
       select: { id: true, name: true, durationMinutes: true, price: true },
       orderBy: { name: "asc" },
     });
