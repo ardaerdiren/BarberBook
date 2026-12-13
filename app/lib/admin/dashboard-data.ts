@@ -87,31 +87,33 @@ export async function getAdminDashboardData() {
     await Promise.all([
       prisma.appointment.count({
         where: {
-          status: "BOOKED",
+          status: { in: ["BOOKED", "COMPLETED"] },
           startAt: { gte: todayStart, lt: tomorrowStart },
         },
       }),
       prisma.appointment.count({
         where: {
           status: "BOOKED",
-          startAt: { gt: now },
+          endAt: { gt: now },
         },
       }),
       prisma.appointment.count({
         where: { status: "CANCELLED" },
       }),
       prisma.appointment.findMany({
+        where: { archivedAt: null },
         take: 5,
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         select: {
           id: true,
           customerName: true,
+          barberName: true,
+          serviceName: true,
           startAt: true,
+          endAt: true,
           price: true,
           durationMinutes: true,
           status: true,
-          barber: { select: { name: true } },
-          service: { select: { name: true } },
         },
       }),
     ]);

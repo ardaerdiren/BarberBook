@@ -1,5 +1,9 @@
 import { unstable_rethrow } from "next/navigation";
 import { getAdminDashboardData } from "@/app/lib/admin/dashboard-data";
+import {
+  getDisplayAppointmentStatus,
+  type AppointmentStatusValue,
+} from "@/app/lib/admin/appointment-status";
 import styles from "../admin.module.css";
 
 const dateTimeFormatter = new Intl.DateTimeFormat("tr-TR", {
@@ -12,8 +16,19 @@ function formatPrice(price: number): string {
   return `${new Intl.NumberFormat("tr-TR").format(price)} TL`;
 }
 
-function appointmentStatusLabel(status: "BOOKED" | "CANCELLED"): string {
-  return status === "BOOKED" ? "Aktif" : "İptal edildi";
+function appointmentStatusLabel(status: AppointmentStatusValue, endAt: Date, now: Date): string {
+  const displayStatus = getDisplayAppointmentStatus(status, endAt, now);
+  if (displayStatus === "cancelled") return "İptal edildi";
+  if (displayStatus === "no-show") return "Gelmedi";
+  if (displayStatus === "completed") return "Tamamlandı";
+  return displayStatus === "requires-completion" ? "Durum bekliyor" : "Aktif";
+}
+
+function appointmentStatusClass(status: AppointmentStatusValue, endAt: Date, now: Date): string {
+  const displayStatus = getDisplayAppointmentStatus(status, endAt, now);
+  if (displayStatus === "cancelled") return styles.statusCancelled;
+  if (displayStatus === "no-show") return styles.statusNoShow;
+  return displayStatus === "completed" ? styles.statusCompleted : styles.statusBooked;
 }
 
 export default async function AdminDashboardPage() {
@@ -38,13 +53,13 @@ export default async function AdminDashboardPage() {
     {
       label: "Bugünkü randevular",
       value: dashboard.todayAppointments,
-      note: "Bugün başlayan ve BOOKED durumundaki randevular",
+      note: "Bugün başlayan BOOKED veya COMPLETED randevular",
       marker: "01",
     },
     {
       label: "Aktif randevular",
       value: dashboard.activeAppointments,
-      note: "Şu andan sonra başlayacak BOOKED randevular",
+      note: "Henüz bitiş zamanı gelmemiş BOOKED randevular",
       marker: "02",
     },
     {
@@ -54,6 +69,7 @@ export default async function AdminDashboardPage() {
       marker: "03",
     },
   ];
+  const now = new Date();
 
   return (
     <div className={styles.dashboardPage}>
@@ -103,8 +119,8 @@ export default async function AdminDashboardPage() {
                 </div>
                 <div className={styles.recentService}>
                   <span className={styles.rowLabel}>HİZMET · BERBER</span>
-                  <strong>{appointment.service.name}</strong>
-                  <span>{appointment.barber.name}</span>
+                  <strong>{appointment.serviceName}</strong>
+                  <span>{appointment.barberName}</span>
                 </div>
                 <div className={styles.recentTime}>
                   <span className={styles.rowLabel}>BAŞLANGIÇ</span>
@@ -118,9 +134,9 @@ export default async function AdminDashboardPage() {
                   <span>{formatPrice(appointment.price)}</span>
                 </div>
                 <span
-                  className={`${styles.statusBadge} ${appointment.status === "BOOKED" ? styles.statusBooked : styles.statusCancelled}`}
+                  className={`${styles.statusBadge} ${appointmentStatusClass(appointment.status, appointment.endAt, now)}`}
                 >
-                  {appointmentStatusLabel(appointment.status)}
+                  {appointmentStatusLabel(appointment.status, appointment.endAt, now)}
                 </span>
               </li>
             ))}

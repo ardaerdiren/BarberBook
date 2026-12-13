@@ -58,6 +58,18 @@ export default function AdminHeader({ username }: { username: string }) {
           >
             Randevular
           </Link>
+          <Link href="/admin/guvenlik" aria-current={pathname.startsWith("/admin/guvenlik") ? "page" : undefined}>
+            Güvenlik
+          </Link>
+          <Link href="/admin/finans" aria-current={pathname.startsWith("/admin/finans") ? "page" : undefined}>
+            Finans
+          </Link>
+          <Link href="/admin/berberler" aria-current={pathname.startsWith("/admin/berberler") ? "page" : undefined}>
+            Berberler
+          </Link>
+          <Link href="/admin/hizmetler" aria-current={pathname.startsWith("/admin/hizmetler") ? "page" : undefined}>
+            Hizmetler
+          </Link>
         </nav>
 
         <div className={styles.headerActions}>
