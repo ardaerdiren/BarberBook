@@ -1,8 +1,8 @@
 import BookingFlow from "./booking-flow";
 
 export const metadata = {
-  title: "Randevu Önizlemesi | BarberBook",
-  description: "BerberBook randevu akışının frontend önizlemesi.",
+  title: "Randevu Al | BarberBook",
+  description: "BarberBook üzerinden berberinizi ve hizmetinizi seçerek randevunuzu oluşturun.",
 };
 
 export default function BookingPage() {

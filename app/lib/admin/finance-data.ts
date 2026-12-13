@@ -34,8 +34,8 @@ export async function getAdminFinanceData() {
         completedAt: true,
         durationMinutes: true,
         price: true,
-        service: { select: { name: true } },
-        barber: { select: { name: true } },
+        serviceName: true,
+        barberName: true,
       },
     }),
   ]);

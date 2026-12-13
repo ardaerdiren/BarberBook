@@ -1,5 +1,6 @@
 import { connection } from "next/server";
 import { prisma } from "@/app/lib/prisma";
+import { logSafeServerError } from "@/app/lib/server/safe-error-log";
 
 export async function GET() {
   await connection();
@@ -16,7 +17,7 @@ export async function GET() {
 
     return Response.json(barbers, { status: 200 });
   } catch (error) {
-    console.error("GET /api/barbers failed:", error);
+    logSafeServerError("GET /api/barbers", error);
 
     return Response.json(
       { error: "Berberler alınırken bir sunucu hatası oluştu." },

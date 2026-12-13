@@ -1,4 +1,5 @@
 import { prisma } from "@/app/lib/prisma";
+import { logSafeServerError } from "@/app/lib/server/safe-error-log";
 
 export async function GET(request: Request) {
   const barberId = new URL(request.url).searchParams.get("barberId")?.trim();
@@ -24,7 +25,7 @@ export async function GET(request: Request) {
 
     return Response.json(services, { status: 200 });
   } catch (error) {
-    console.error("GET /api/services failed:", error);
+    logSafeServerError("GET /api/services", error);
 
     return Response.json(
       { error: "Hizmetler alınırken bir sunucu hatası oluştu." },

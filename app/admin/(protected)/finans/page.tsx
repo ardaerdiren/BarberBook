@@ -102,8 +102,8 @@ export default async function AdminFinancePage() {
                 </div>
                 <div className={styles.recentService}>
                   <span className={styles.rowLabel}>HİZMET · BERBER</span>
-                  <strong>{appointment.service.name}</strong>
-                  <span>{appointment.barber.name}</span>
+                  <strong>{appointment.serviceName}</strong>
+                  <span>{appointment.barberName}</span>
                 </div>
                 <div className={styles.recentTime}>
                   <span className={styles.rowLabel}>RANDEVU TARİHİ</span>

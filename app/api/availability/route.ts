@@ -1,4 +1,5 @@
 import { prisma } from "@/app/lib/prisma";
+import { logSafeServerError } from "@/app/lib/server/safe-error-log";
 
 const timeZone = "Europe/Istanbul";
 const openingMinute = 8 * 60;
@@ -137,7 +138,7 @@ export async function GET(request: Request) {
     if (!service) return errorResponse("Hizmet bulunamadı veya aktif değil.", 404);
     if (!assignment) return errorResponse("Bu berber seçilen hizmeti sunmuyor.", 404);
     if (!Number.isInteger(service.durationMinutes) || service.durationMinutes <= 0) {
-      console.error("GET /api/availability found an invalid service duration:", serviceId);
+      console.error("GET /api/availability found invalid service duration metadata.");
       return errorResponse("Hizmet süresi kullanılamıyor.", 500);
     }
 
@@ -189,7 +190,7 @@ export async function GET(request: Request) {
       { status: 200 },
     );
   } catch (error) {
-    console.error("GET /api/availability failed:", error);
+    logSafeServerError("GET /api/availability", error);
     return errorResponse("Müsait saatler hesaplanırken bir sunucu hatası oluştu.", 500);
   }
 }
