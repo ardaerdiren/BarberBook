@@ -9,12 +9,15 @@ import {
   revokeAdminSession,
   setAdminSessionCookie,
 } from "@/app/lib/auth/session";
+import { hasValidSameOrigin } from "@/app/lib/auth/request-security";
+import { resolveBookingClientIp } from "@/app/lib/booking/abuse-utils";
 import {
-  checkLoginRateLimit,
-  clearLoginRateLimit,
-  getRequestClientIp,
-  hasValidSameOrigin,
-} from "@/app/lib/auth/request-security";
+  completeAdminLoginAttempt,
+  markAdminLoginAttemptFailed,
+  releaseAdminLoginAttempt,
+  reserveAdminLoginAttempt,
+} from "@/app/lib/auth/login-attempts";
+import { recordSecurityEvent } from "@/app/lib/admin/security-event-writer";
 
 const MAX_BODY_BYTES = 4 * 1024;
 const MAX_PASSWORD_BYTES = 1024;
@@ -26,6 +29,7 @@ let dummyPasswordHash: Promise<string> | undefined;
 type LoginStage =
   | "admin_lookup"
   | "password_verification"
+  | "rate_limit_reservation"
   | "previous_session_cleanup"
   | "new_session_creation"
   | "session_cookie_write";
@@ -126,26 +130,35 @@ function getSafeErrorMetadata(error: unknown): { errorType: string; errorCode?: 
 }
 
 export async function POST(request: Request): Promise<Response> {
+  const securityIp = resolveBookingClientIp(request);
   if (!hasValidSameOrigin(request)) {
+    await recordSecurityEvent({
+      eventType: "ADMIN_LOGIN_INVALID_REQUEST",
+      ip: securityIp,
+      action: "origin_rejected",
+    });
     return jsonResponse({ error: "İstek kaynağı doğrulanamadı." }, 403);
   }
-
-  const clientIp = getRequestClientIp(request);
-  const rateLimit = checkLoginRateLimit(clientIp);
-  if (!rateLimit.allowed) {
-    return jsonResponse(
-      { error: "Çok fazla giriş denemesi yapıldı. Lütfen daha sonra tekrar deneyin." },
-      429,
-      { "Retry-After": String(rateLimit.retryAfterSeconds) },
-    );
+  if (!securityIp) {
+    return jsonResponse({ error: "Giriş güvenlik kontrolü şu anda kullanılamıyor." }, 503);
   }
 
   const parsedBody = await readJsonBody(request);
   if (!parsedBody.ok) {
+    await recordSecurityEvent({
+      eventType: "ADMIN_LOGIN_INVALID_REQUEST",
+      ip: securityIp,
+      action: "request_body_rejected",
+    });
     return jsonResponse({ error: parsedBody.message }, parsedBody.status);
   }
 
   if (!isRecord(parsedBody.value)) {
+    await recordSecurityEvent({
+      eventType: "ADMIN_LOGIN_INVALID_REQUEST",
+      ip: securityIp,
+      action: "request_body_rejected",
+    });
     return jsonResponse({ error: "Kullanıcı adı ve şifre zorunludur." }, 400);
   }
 
@@ -157,19 +170,46 @@ export async function POST(request: Request): Promise<Response> {
     rawUsername.length > 128 ||
     Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES
   ) {
+    await recordSecurityEvent({
+      eventType: "ADMIN_LOGIN_INVALID_REQUEST",
+      ip: securityIp,
+      action: "request_body_rejected",
+    });
     return jsonResponse({ error: "Kullanıcı adı ve şifre geçerli biçimde girilmelidir." }, 400);
   }
 
   // Keep this normalization identical to scripts/create-admin.ts.
   const username = rawUsername.normalize("NFKC").trim().toLowerCase();
   if (!usernamePattern.test(username) || Array.from(password).length < 12) {
+    await recordSecurityEvent({
+      eventType: "ADMIN_LOGIN_INVALID_REQUEST",
+      ip: securityIp,
+      action: "request_body_rejected",
+    });
     return jsonResponse({ error: "Kullanıcı adı ve şifre geçerli biçimde girilmelidir." }, 400);
   }
 
   let newSessionToken: string | undefined;
+  let reservation: Extract<Awaited<ReturnType<typeof reserveAdminLoginAttempt>>, { status: "reserved" }> | undefined;
   let stage: LoginStage = "admin_lookup";
 
   try {
+    stage = "rate_limit_reservation";
+    const attempt = await reserveAdminLoginAttempt(securityIp, username);
+    if (attempt.status === "rate_limited") {
+      await recordSecurityEvent({
+        eventType: "ADMIN_LOGIN_RATE_LIMIT_EXCEEDED",
+        ip: securityIp,
+        action: "login_rate_limit",
+      });
+      return jsonResponse(
+        { error: "Çok fazla giriş denemesi yapıldı. Lütfen daha sonra tekrar deneyin." },
+        429,
+        { "Retry-After": String(attempt.retryAfterSeconds) },
+      );
+    }
+    reservation = attempt;
+
     const admin = await prisma.admin.findUnique({
       where: { username },
       select: { id: true, username: true, passwordHash: true },
@@ -179,6 +219,13 @@ export async function POST(request: Request): Promise<Response> {
     const storedHash = admin?.passwordHash ?? (await getDummyPasswordHash());
     const validPassword = await verifyPassword(password, storedHash);
     if (!admin || !validPassword) {
+      await markAdminLoginAttemptFailed(reservation);
+      reservation = undefined;
+      await recordSecurityEvent({
+        eventType: "ADMIN_LOGIN_FAILED",
+        ip: securityIp,
+        action: "credentials_rejected",
+      });
       return jsonResponse({ error: "Kullanıcı adı veya şifre hatalı." }, 401);
     }
 
@@ -193,10 +240,14 @@ export async function POST(request: Request): Promise<Response> {
 
     stage = "session_cookie_write";
     await setAdminSessionCookie(session.token, session.expiresAt);
-    clearLoginRateLimit(clientIp);
+    await completeAdminLoginAttempt(reservation);
+    reservation = undefined;
 
     return jsonResponse({ admin: { id: admin.id, username: admin.username } }, 200);
   } catch (error: unknown) {
+    if (reservation) {
+      await releaseAdminLoginAttempt(reservation).catch(() => undefined);
+    }
     if (newSessionToken) {
       await revokeAdminSession(newSessionToken).catch(() => undefined);
       await clearAdminSessionCookie().catch(() => undefined);
